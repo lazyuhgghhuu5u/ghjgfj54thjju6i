@@ -1,0 +1,265 @@
+╔══════════════════════════════════════════════════════════════════════════╗
+║                           AI_CONTEXT.txt                                ║
+║  Léelo antes de tocar cualquier código.                                 ║
+╚══════════════════════════════════════════════════════════════════════════╝
+
+QUÉ ES
+───────
+Editor de vídeo dividido en 3 capas deliberadamente separadas:
+
+   core/          motor agnóstico (modelo + física + serialización)
+   api_interna/   puente entre core y servidor + adaptadores de navegador
+   gui/           interfaz actual (reemplazable)
+
+OBJETIVO
+────────
+Poder sustituir la GUI completa por cualquier otra — presente o futura,
+de cualquier editor — reescribiendo SOLO gui/.
+
+   core/ y api_interna/ deben quedar intactos ante un cambio de GUI.
+   Si al cambiar de GUI necesitas tocar core/ o api_interna/, hay una
+   fuga arquitectónica que debe corregirse primero.
+
+DÓNDE VIVE CADA COSA
+────────────────────
+   core/          no sabe qué es un DOM, un píxel, un color ni una vista.
+   api_interna/   no sabe qué es un DOM. Habla con el servidor y adapta
+                  eventos del navegador.
+   gui/           única capa que toca DOM, CSS, píxeles, modales, eventos.
+
+REGLA
+─────
+La IA que construya la nueva GUI trabaja así:
+   1. lee core/ + api_interna/ como caja negra agnóstica
+   2. construye encima una gui/ nueva que consume la API interna
+   3. nunca modifica core/ ni api_interna/
+
+El núcleo es intocable.
+
+QUÉ HACE LA NUEVA GUI CON LOS CONCEPTOS INTERNOS
+────────────────────────────────────────────────
+El core usa nombres y estructuras internas que reflejan su dominio.
+Esos nombres son válidos y NO deben renombrarse al cambiar de GUI:
+renombrarlos rompería el contrato con el servidor y obligaría a tocar
+el core.
+
+Cuando la nueva GUI tenga conceptos visuales distintos a los del modelo
+interno, hay dos casos:
+
+   a) Solo cambia el NOMBRE visible.
+      Ejemplo: el core expone un campo con cierto nombre y la GUI lo
+      muestra al usuario con otra etiqueta. No requiere nada especial:
+      la GUI pinta el texto que quiera sobre el mismo dato.
+
+   b) Cambia la FORMA.
+      Ejemplo: la GUI necesita "un clip" como un objeto único con
+      propiedades editables, pero internamente son N segments
+      independientes unidos solo por un identificador compartido.
+      Ejemplo: la GUI necesita una jerarquía visual de 4 niveles, pero
+      internamente solo hay 2 y los superiores se infieren por campos.
+      Ejemplo: la GUI necesita exponer operaciones que internamente
+      tocan varias sublistas a la vez.
+
+Para el caso (b), la GUI incluye una capa opcional de adaptación:
+
+   gui/interchange_adapter.js
+
+Su rol es transformar la ESTRUCTURA del modelo interno a la forma que
+la nueva GUI espera, sin tocar el modelo ni el contrato con el servidor.
+
+ACLARACIÓN: "interchange" vs "interchange_adapter.js"
+─────────────────────────────────────────────────────
+No confundir ambos términos.
+
+   "interchange"             → nombre de una FAMILIA de formatos de
+                               intercambio de línea de tiempo usados en
+                               la industria del vídeo. Pertenecen a esa
+                               familia: XML, AAF, EDL, OMF, OTIO, y
+                               también JSON cuando se usa con ese fin.
+
+   "interchange_adapter.js"  → nombre del fichero DENTRO de gui/ que
+                               implementa la adaptación entre el modelo
+                               del core y la GUI nueva.
+
+En este proyecto el "formato de intercambio" que se usa es JSON, no XML.
+El adaptador trabaja sobre ese JSON.
+
+RESUMEN
+───────
+   - El core habla su idioma. No se renombra.
+   - La GUI habla el suyo.
+   - Si solo cambian etiquetas visuales → no hace falta nada extra.
+   - Si cambia la estructura → gui/interchange_adapter.js hace la
+     conversión, y el core queda intacto.
+
+
+
+CÓMO EL NÚCLEO NOTIFICA ERRORES/AVISOS A LA CAPA VISUAL
+───────────────────────────────────────────────────────
+El núcleo (core/) NO conoce ninguna función, símbolo ni concepto de
+la capa visual. Si lo hiciera, dejaría de ser agnóstico y ataría el
+modelo a una representación concreta.
+
+Patrón usado: inversión de dependencias mediante arrays de warnings.
+
+  1. El núcleo recibe un parámetro opcional `warnings` (array).
+     Si detecta una situación que el usuario final debería conocer,
+     hace `warnings.push("mensaje")` y sigue su ejecución. No llama
+     a ninguna función externa.
+
+  2. La capa api_interna crea ese array, se lo pasa al núcleo, lo
+     recoge al terminar, y por cada mensaje emite un evento:
+        emit("physics-warning", { message: "..." })
+
+  3. La capa visual se suscribe a "physics-warning" y decide
+     libremente qué hacer con el mensaje. El núcleo nunca se entera
+     de esa decisión.
+
+Regla: cualquier aviso o error que nazca en core/ o api_interna/ se
+comunica a la capa visual SOLO mediante eventos. El núcleo jamás
+importa ni referencia símbolos de la capa visual, ni siquiera con
+guard typeof.
+
+Esto aplica también al resto de eventos del sistema:
+  - "model-changed"    → el modelo cambió; la vista debe reconstruirse
+  - "persist-done"     → persistencia completada
+  - "persist-progress" → { fraction } progreso de una operación larga
+  - "file-picked"      → { file, bg_id } un archivo fue seleccionado
+  - "physics-warning"  → { message } el motor detectó y corrigió una
+                          anomalía física que el usuario debe conocer
+
+Añadir un nuevo tipo de aviso consiste en: definir el nombre del
+evento en api_interna/, emitirlo desde donde corresponda, y que la
+capa visual se suscriba si le interesa. Nunca al revés.
+
+
+SOBRE LA INVARIANCIA DEL CÓDIGO
+───────────────────────────────
+No confundir "capa" con "estabilidad". Son dos cosas distintas.
+
+  core/ + api_interna/  →  ~100% invariante bajo cambio de GUI.
+                           Todo su contenido se reutiliza tal cual al
+                           construir cualquier otra interfaz visual.
+
+  gui/                  →  MIXTO.
+                           NO es 0% invariante. NO es lo opuesto a las
+                           otras dos capas. Dentro de gui/ conviven:
+
+                             - partes invariantes: conceptos que
+                               cualquier editor visual necesita aunque
+                               su forma cambie (ej: agrupar segments
+                               por bg_id para representar un clip,
+                               traducir clics del usuario a operaciones
+                               del modelo, leer posiciones para pintar).
+
+                             - partes variantes: decisiones del
+                               paradigma visual concreto (ej: pintar
+                               filas horizontales en una cinta, un
+                               menú contextual con botones específicos,
+                               un modal con inputs concretos). Se
+                               descartan al cambiar de GUI.
+
+Al migrar a otra interfaz visual: no se borra gui/ entero. Se
+reutilizan sus partes invariantes (adaptándolas de forma) y se
+reescriben sus partes variantes. Las otras dos capas (core/ y
+api_interna/) se copian sin tocar una línea.
+
+Las "fugas de GUI" que se limpian de core/ y api_interna/ son
+precisamente para garantizar que esas dos capas no dependen de
+NINGUNA parte variante de gui/. Así pueden declararse 100%
+reutilizables en cualquier editor futuro.
+
+
+
+
+
+QUÉ ES UN "LAYER" Y QUÉ NO
+──────────────────────────
+En este proyecto la palabra "layer" tiene un significado EXACTO.
+No es "propiedad". No es "clip". No es "item". Es una fila del
+timeline: audio, video, texto, escena, etc.
+
+Definición operativa:
+
+   layer  =  una sublista de unica_regla.rectangulos cuyo primer
+             elemento tiene property === "filename".
+             Todos los items de esa sublista son los clips de ese
+             layer, y comparten:
+                - el mismo layer_name   (nombre del layer)
+                - el mismo index_layer  (índice del layer)
+
+   clip   =  cada elemento individual de la sublista de filename.
+             Se identifica por su bg_id (único por layer).
+
+   propiedad  =  cualquier sublista cuya property NO sea "filename"
+                 (position, scale, rotation, opacity, ai_plugin*,
+                 camera_*, etc.).
+                 Una propiedad NO es un layer. Es un atributo de un
+                 clip concreto.
+
+REGLA DURA
+──────────
+Toda propiedad de un clip vive en la sublista de su mismo bg_id.
+   → Si un clip tiene bg_id = 7, sus position/scale/rotation/opacity
+     estarán en sublistas distintas pero TODOS sus elementos tendrán
+     bg_id = 7.
+   → Jamás existe una propiedad huérfana sin clip.
+   → Jamás una propiedad de un clip "se escapa" a otro bg_id.
+
+CASO ESPECIAL: scene
+────────────────────
+"scene" es un layer de filename, pero NO se comporta como los demás:
+   - Tiene sus propias propiedades (camera_position, camera_zoom,
+     camera_rotation, camera_plugin) en lugar de las visuales.
+   - Su geometría (start/end) se ajusta automáticamente al clip más
+     largo del proyecto (ver syncSceneEndToMaxFilenameEnd en gui/).
+   - No se dibuja en la vista principal "filename", tiene su propia
+     vista "scene".
+   - Una parte de la física (resolvePhysicalCoherence) NO constriñe
+     sus propiedades al rango de su filename
+     (PHYSICS_FILETYPE_RULES.scene.constrainPropsToFilenameRange = false).
+Tratar scene como un filename cualquiera rompe la física.
+
+TRAMPAS DE NOMENCLATURA EN EL CÓDIGO (no son bugs, son nombres malos)
+─────────────────────────────────────────────────────────────────────
+Al leer el código hay que saber que algunos nombres NO significan lo
+que parecen. No renombrar sin revisar todos los usos; pero al LEER,
+traducir mentalmente:
+
+   1. item_types  (core/state.js)
+      Contiene nombres de LAYERS agrupados por filetype:
+         { image: ["Timeline_1"], video: ["Timeline_2"], audio: [] }
+      NO contiene "tipos de items". Es un índice de layers.
+
+   2. layerKey / layersByRow  (core/dinamica_bloques.js, SOLO ahí)
+      En realidad son PROPIEDADES, no layers:
+         - layerKey       = nombre de una propiedad ("position", ...)
+         - layersByRow    = { index_layer: ["filename","position",...] }
+                            = propiedades presentes en los clips de esa fila
+      El concepto está bien modelado (segments[property] → array);
+      solo el nombre de la variable engaña.
+      Afecta a 11 funciones, todas dentro del mismo archivo.
+
+   3. resolveDrift usa "lk" en lugar de "layerKey" — mismo concepto
+      mal abreviado.
+
+   4. En el contrato con el servidor (serialize.js) el layer se llama
+      "item":
+         layer_name → item_name
+         index_layer → index_item
+      Es solo un renombrado de salida; en el cliente manda "layer".
+
+RESUMEN
+───────
+   - "layer"  = fila del timeline = sublista de filenames.
+   - "clip"   = elemento individual, identificado por bg_id.
+   - "propiedad" = sublista con property != "filename"; pertenece a un
+                   clip por bg_id, no es un layer.
+   - scene    = layer de filename con física y vistas especiales.
+   - No confiar en los nombres layerKey / layersByRow / item_types:
+     describen propiedades o layers-agrupados, no lo que sugiere su
+     nombre.
+
+
+
+
